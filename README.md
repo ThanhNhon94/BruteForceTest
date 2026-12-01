@@ -8,7 +8,7 @@ bằng một đồ thị.
 |-----------|------|--------------------|
 | 1 lõi CPU (tuần tự) | `single_core.py` | Không — duyệt lần lượt |
 | Nhiều lõi CPU | `multi_core.py` | `multiprocessing`, chia theo tiền tố 2 ký tự (1.296 việc), gom lô |
-| GPU (NVIDIA CUDA) | `gpu.py` | `numba.cuda`, mỗi luồng một tổ hợp |
+| GPU (NVIDIA CUDA) | `gpu.py` | `numba.cuda`, mỗi luồng một tổ hợp, độ dài bất kỳ |
 
 ## Ý tưởng
 
@@ -20,9 +20,10 @@ mục tiêu. Với mật khẩu 4 ký tự và bộ ký tự 36 (chữ thường
 Công việc này **song song hoá rất tốt**: mỗi tổ hợp độc lập nhau, nên chia cho nhiều
 lõi CPU hoặc hàng nghìn nhân GPU đều được — đó chính là điều đồ thị muốn cho thấy.
 
-> Điểm tinh tế: phần GPU tự cài đặt MD5 cho thông điệp đúng **4 byte** (1 block 512-bit,
-> phần đệm cố định) nên kernel gọn và nhanh. Phần toán này đã được đối chiếu **khớp
-> 100% với `hashlib`** của Python.
+> Điểm tinh tế: phần GPU tự cài đặt MD5 ngay trong kernel. Mật khẩu dài tới **55 ký tự**
+> vẫn nằm gọn trong **1 block 512-bit** sau khi đệm, nên kernel chỉ cần tính 1 block.
+> Phần toán này đã được đối chiếu **khớp 100% với `hashlib`** của Python với mọi độ
+> dài từ 1 đến 55.
 
 ## Cài đặt
 
@@ -50,6 +51,47 @@ python gpu.py
 ```
 
 Kết quả in ra bảng thời gian và lưu đồ thị **`benchmark_result.png`**.
+
+## GPU với mật khẩu độ dài bất kỳ
+
+`gpu.py` không còn cố định 4 ký tự mà nhận độ dài từ **1 đến 55**:
+
+```bash
+python gpu.py                       # mặc định 4 ký tự (trường hợp xấu nhất)
+python gpu.py --length 6            # mật khẩu 6 ký tự
+python gpu.py --password abc12      # tự chọn mật khẩu để thử (độ dài = 5)
+python gpu.py --length 7 --yes      # bỏ qua câu hỏi xác nhận
+```
+
+Khi độ dài **lớn hơn 6**, chương trình **cảnh báo** và hỏi lại trước khi chạy, vì mỗi
+ký tự thêm vào làm thời gian tăng khoảng 36 lần:
+
+```
+CẢNH BÁO: mật khẩu dài 7 ký tự (> 6) sẽ mất RẤT NHIỀU thời gian để thực thi!
+  Không gian tìm kiếm: 36^7 = 78,364,164,096 tổ hợp, gấp 46,656 lần so với 4 ký tự.
+  Mỗi ký tự thêm vào làm thời gian tăng khoảng 36 lần.
+Bạn vẫn muốn tiếp tục? (y/N):
+```
+
+| Độ dài | Số tổ hợp (36 ký tự) | Gấp bao nhiêu lần 4 ký tự |
+|--------|----------------------|---------------------------|
+| 4 | 1.679.616 | 1 |
+| 5 | 60.466.176 | 36 |
+| 6 | 2.176.782.336 | 1.296 |
+| 7 | 78.364.164.096 | 46.656 |
+| 8 | 2.821.109.907.456 | 1.679.616 |
+
+Cách hoạt động:
+
+- Mỗi luồng GPU giải mã chỉ số thành `length` ký tự, xếp từng byte vào block 512-bit
+  (little-endian), thêm byte đệm `0x80` và ghi độ dài `length × 8` bit vào word 14.
+- Không gian được chạy theo **từng đợt** khoảng 67 triệu tổ hợp. Tìm thấy ở đợt nào thì
+  **dừng ngay** ở đợt đó, và mỗi đợt in **tiến độ + thời gian còn lại** ước tính.
+- Giới hạn: tối đa 55 ký tự (1 block MD5), và tổng số tổ hợp phải nhỏ hơn 2^63
+  (với 36 ký tự thì tối đa 12 ký tự).
+
+Khi gọi từ code, `gpu.crack(target, charset, length)` in cảnh báo ra stderr nếu
+`length > 6` nhưng không hỏi lại, để không chặn các script như `benchmark.py`.
 
 ## Đo Speedup & Efficiency theo số CPU
 
@@ -145,7 +187,7 @@ CHARSET = string.ascii_letters + string.digits   # 62 ký tự -> 62^4 ≈ 14,8 
 common.py        # bộ ký tự, ánh xạ chỉ số -> chuỗi, hàm MD5 dùng chung
 single_core.py   # brute force 1 lõi
 multi_core.py    # brute force đa nhân (multiprocessing, chia việc + gom lô)
-gpu.py           # brute force GPU (numba CUDA, MD5 1-block)
+gpu.py           # brute force GPU (numba CUDA), mật khẩu độ dài 1..55
 benchmark.py     # chạy cả 3 + vẽ đồ thị so sánh thời gian
 scaling.py       # đo Speedup / Efficiency theo số CPU + vẽ đồ thị
 requirements.txt
