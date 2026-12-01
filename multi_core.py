@@ -1,9 +1,10 @@
 """
 multi_core.py - Brute force MD5 chạy SONG SONG trên nhiều lõi CPU.
 
-Ý tưởng: chia không gian tìm kiếm theo ký tự đầu tiên. Mỗi "công việc" ứng với
-một tiền tố (prefix) 1 ký tự và phải vét cạn (length-1) ký tự còn lại. Pool tiến
+Ý tưởng: chia không gian tìm kiếm theo tiền tố (prefix). Mỗi "công việc" ứng với
+một tiền tố dài `prefix_len` ký tự và phải vét cạn các ký tự còn lại. Pool tiến
 trình của multiprocessing phân phối các công việc này cho các lõi CPU.
+Mặc định prefix_len = 2 (1.296 việc nhỏ) để cân bằng tải tốt khi có nhiều lõi.
 
 Vì các tiến trình không chia sẻ bộ nhớ nên đây là song song thật sự, vượt qua
 giới hạn GIL của Python.
@@ -26,17 +27,32 @@ def _worker(args):
     return None
 
 
-def crack(target_hash, charset=CHARSET, length=PASSWORD_LENGTH, workers=None):
+def crack(target_hash, charset=CHARSET, length=PASSWORD_LENGTH, workers=None,
+          prefix_len=2):
     """Tìm mật khẩu khớp target_hash bằng nhiều tiến trình.
+
+    workers    : số tiến trình (mặc định = số lõi CPU).
+    prefix_len : độ dài tiền tố dùng để chia việc.
+        - 1 -> len(charset) công việc (36 việc với bộ 36 ký tự). Việc "to", dễ
+          bị MẤT CÂN BẰNG TẢI khi số lõi không chia hết 36 (vd 8 lõi: 36/8 = 4,5
+          nên vòng cuối chỉ 4/8 lõi làm việc -> efficiency tối đa 90%).
+        - 2 -> len(charset)^2 công việc (1.296 việc). Việc "nhỏ", các lõi rảnh
+          lấy việc tiếp ngay nên tải đều hơn, efficiency cao hơn khi nhiều lõi.
 
     Trả về (mật_khẩu_hoặc_None, số_lần_thử_ước_lượng).
     """
     workers = workers or mp.cpu_count()
-    # Mỗi ký tự đầu là một công việc độc lập -> len(charset) công việc.
-    tasks = [(p, target_hash, charset, length) for p in charset]
+    prefix_len = max(1, min(prefix_len, length))
+    # Mỗi tiền tố là một công việc độc lập -> len(charset)^prefix_len công việc.
+    tasks = [("".join(p), target_hash, charset, length)
+             for p in itertools.product(charset, repeat=prefix_len)]
+
+    # Gom việc thành lô (chunk) để giảm chi phí gửi/nhận giữa các tiến trình (IPC),
+    # nhưng vẫn đủ nhiều lô (~4 lô/lõi) để lõi nào rảnh thì lấy lô tiếp -> tải đều.
+    chunksize = max(1, len(tasks) // (workers * 4))
 
     with mp.Pool(processes=workers) as pool:
-        for result in pool.imap_unordered(_worker, tasks):
+        for result in pool.imap_unordered(_worker, tasks, chunksize=chunksize):
             if result is not None:
                 pool.terminate()  # dừng sớm khi đã tìm ra
                 return result, total_space(charset, length)
