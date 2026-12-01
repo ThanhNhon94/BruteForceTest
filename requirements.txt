@@ -1,0 +1,7 @@
+# Bắt buộc cho benchmark + vẽ đồ thị (bản CPU)
+numpy
+matplotlib
+
+# Chỉ cần cho phiên bản GPU (gpu.py). Cần GPU NVIDIA + CUDA Toolkit.
+# Nếu không có GPU, cứ bỏ qua dòng này; benchmark.py vẫn chạy 2 bản CPU.
+numba
