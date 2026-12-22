@@ -173,12 +173,16 @@ if GPU_AVAILABLE:
 
 
 def crack(target_hash, charset=CHARSET, length=PASSWORD_LENGTH,
-          batch_size=BATCH_SIZE, verbose=False, warn=True):
+          batch_size=BATCH_SIZE, verbose=False, warn=True, timings=None):
     """Tìm mật khẩu dài `length` ký tự khớp target_hash bằng GPU.
 
     batch_size : số tổ hợp mỗi lần gọi kernel.
     verbose    : in tiến độ sau mỗi đợt (hữu ích khi mật khẩu dài).
     warn       : in cảnh báo nếu length > WARN_LENGTH.
+    timings    : nếu truyền vào một dict, hàm điền thời gian từng phần (xem
+                 common.print_breakdown). Phần SONG SONG = thời gian kernel chạy
+                 trên hàng nghìn nhân CUDA; phần TUẦN TỰ = chuẩn bị + copy dữ
+                 liệu giữa host (CPU) và device (GPU).
 
     Trả về (mật_khẩu_hoặc_None, số_tổ_hợp_đã_thử).
     """
@@ -190,6 +194,8 @@ def crack(target_hash, charset=CHARSET, length=PASSWORD_LENGTH,
         if msg:
             print(msg, file=sys.stderr)
 
+    # --- (TUẦN TỰ) Chuẩn bị trên host + chép dữ liệu lên GPU (Host->Device) ---
+    _t = time.perf_counter()
     digest = bytes.fromhex(target_hash)
     ta = int.from_bytes(digest[0:4], "little")
     tb = int.from_bytes(digest[4:8], "little")
@@ -203,23 +209,36 @@ def crack(target_hash, charset=CHARSET, length=PASSWORD_LENGTH,
     d_K = cuda.to_device(_K)
     d_S = cuda.to_device(_S)
     d_result = cuda.to_device(np.array([-1], dtype=np.int64))
+    t_setup = time.perf_counter() - _t
+
+    # Tích luỹ riêng thời gian 2 loại việc trong vòng lặp đợt (batch):
+    t_kernel = 0.0  # (SONG SONG) kernel chạy trên GPU
+    t_copy = 0.0    # (TUẦN TỰ)  chép kết quả về host (Device->Host) sau mỗi đợt
 
     threads_per_block = 256
     t0 = time.perf_counter()
     offset = 0
+    found = None
     while offset < N:
         count = min(batch_size, N - offset)
         blocks = min(4096, (count + threads_per_block - 1) // threads_per_block)
 
+        # (SONG SONG) phóng kernel + chờ GPU tính xong cả đợt
+        _tk = time.perf_counter()
         _md5_kernel[blocks, threads_per_block](
             d_cs, np.int64(len(charset)), np.int64(length),
             np.uint32(ta), np.uint32(tb), np.uint32(tc), np.uint32(td),
             d_K, d_S, np.int64(offset), np.int64(count), d_result,
         )
         cuda.synchronize()
+        t_kernel += time.perf_counter() - _tk
         offset += count
 
+        # (TUẦN TỰ) đọc kết quả từ GPU về CPU
+        _tc = time.perf_counter()
         idx = int(d_result.copy_to_host()[0])
+        t_copy += time.perf_counter() - _tc
+
         if verbose:
             dt = time.perf_counter() - t0
             rate = offset / dt if dt > 0 else 0
@@ -227,13 +246,20 @@ def crack(target_hash, charset=CHARSET, length=PASSWORD_LENGTH,
             print(f"  [GPU] {offset / N:6.1%}  {offset:,}/{N:,}  "
                   f"~{rate / 1e6:,.0f}M hash/s  còn ~{eta:,.0f}s", end="\r")
         if idx >= 0:  # đã tìm thấy -> dừng sớm
-            if verbose:
-                print()
-            return index_to_candidate(idx, charset, length), offset
+            found = index_to_candidate(idx, charset, length)
+            break
 
     if verbose:
         print()
-    return None, N
+
+    tried = offset if found is not None else N
+    if timings is not None:
+        timings["parallel"] = {"kernel MD5 trên GPU": t_kernel}
+        timings["serial"] = {
+            "chuẩn bị + copy Host->Device": t_setup,
+            "copy kết quả Device->Host": t_copy,
+        }
+    return found, tried
 
 
 # ----------------------------------------------------------------------------
@@ -290,8 +316,13 @@ if __name__ == "__main__":
     # Lần chạy đầu để biên dịch kernel (warm-up), dùng mật khẩu ngắn cho nhanh
     crack(md5_hex(CHARSET[0]), CHARSET, 1, warn=False)
 
+    from common import print_breakdown
+
+    timings = {}
     t0 = time.perf_counter()
-    found, tried = crack(target, CHARSET, length, verbose=True, warn=False)
+    found, tried = crack(target, CHARSET, length, verbose=True, warn=False,
+                         timings=timings)
     dt = time.perf_counter() - t0
     print(f"[GPU] Tìm thấy: {found} sau {tried:,} lần thử trong {dt:.3f}s "
           f"(~{tried / dt / 1e6:.1f} triệu hash/giây)")
+    print_breakdown("GPU", timings)

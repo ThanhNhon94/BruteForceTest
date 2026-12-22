@@ -21,7 +21,8 @@ import matplotlib.pyplot as plt
 
 import single_core
 import multi_core
-from common import CHARSET, PASSWORD_LENGTH, index_to_candidate, make_target, total_space
+from common import (CHARSET, PASSWORD_LENGTH, index_to_candidate, make_target,
+                   print_breakdown, split_times, total_space)
 
 
 def _timed(fn, *args, **kwargs):
@@ -42,18 +43,24 @@ def run_benchmarks(use_gpu=True):
     print(f"MD5 mục tiêu        : {target}")
     print("=" * 60)
 
-    results = {}  # tên -> (thời gian giây, mật khẩu tìm được)
+    results = {}  # tên -> (thời gian giây, mật khẩu tìm được, timings)
 
     # --- 1 lõi CPU ---
-    (found, tried), dt = _timed(single_core.crack, target, charset, length)
-    results["1 core\n(CPU)"] = (dt, found)
+    timings = {}
+    (found, tried), dt = _timed(single_core.crack, target, charset, length,
+                                timings=timings)
+    results["1 core\n(CPU)"] = (dt, found, timings)
     print(f"[1 core]      {dt:8.3f}s  -> {found}  (~{tried/dt/1e6:.2f}M hash/s)")
+    print_breakdown("1 core", timings)
 
     # --- Nhiều lõi CPU ---
     ncpu = mp.cpu_count()
-    (found, tried), dt = _timed(multi_core.crack, target, charset, length)
-    results[f"{ncpu} core\n(CPU)"] = (dt, found)
+    timings = {}
+    (found, tried), dt = _timed(multi_core.crack, target, charset, length,
+                                timings=timings)
+    results[f"{ncpu} core\n(CPU)"] = (dt, found, timings)
     print(f"[{ncpu} core]      {dt:8.3f}s  -> {found}  (~{tried/dt/1e6:.2f}M hash/s)")
+    print_breakdown(f"{ncpu} core", timings)
 
     # --- GPU ---
     if use_gpu:
@@ -61,9 +68,12 @@ def run_benchmarks(use_gpu=True):
             import gpu
             if gpu.GPU_AVAILABLE:
                 gpu.crack(target, charset, length)  # warm-up (biên dịch kernel)
-                (found, tried), dt = _timed(gpu.crack, target, charset, length)
-                results["GPU\n(CUDA)"] = (dt, found)
+                timings = {}
+                (found, tried), dt = _timed(gpu.crack, target, charset, length,
+                                            timings=timings)
+                results["GPU\n(CUDA)"] = (dt, found, timings)
                 print(f"[GPU]         {dt:8.3f}s  -> {found}  (~{tried/dt/1e6:.1f}M hash/s)")
+                print_breakdown("GPU", timings)
             else:
                 print(f"[GPU]         BỎ QUA - không có CUDA ({gpu._IMPORT_ERROR})")
         except Exception as e:
@@ -104,6 +114,44 @@ def plot(results, N, outfile="benchmark_result.png"):
     print(f"\nĐã lưu đồ thị: {outfile}")
 
 
+def plot_breakdown(results, outfile="benchmark_breakdown.png"):
+    """Cột chồng: mỗi phiên bản = phần SONG SONG + phần TUẦN TỰ.
+
+    Cho thấy trực quan phần nào song song hóa được và chi phí tuần tự (overhead)
+    còn lại — chính thứ giới hạn tăng tốc theo định luật Amdahl.
+    """
+    labels = list(results.keys())
+    par = [split_times(results[k][2])[0] for k in labels]   # song song
+    ser = [split_times(results[k][2])[1] for k in labels]   # tuần tự
+
+    fig, ax = plt.subplots(figsize=(8, 5.5))
+    b1 = ax.bar(labels, par, width=0.6, color="#54A24B", zorder=3,
+                label="Phần song song được")
+    b2 = ax.bar(labels, ser, width=0.6, bottom=par, color="#E45756", zorder=3,
+                label="Phần tuần tự (không song song)")
+
+    for i, k in enumerate(labels):
+        total = par[i] + ser[i]
+        if total <= 0:
+            continue
+        # Ghi % tuần tự lên đầu cột (fraction serial càng lớn, speedup càng kém)
+        ax.annotate(f"tuần tự {100*ser[i]/total:.1f}%",
+                    xy=(i, total), xytext=(0, 4), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=9, fontweight="bold")
+
+    ax.set_ylabel("Thời gian (giây)")
+    ax.set_title("Phân rã thời gian: phần song song được vs phần tuần tự", pad=16)
+    ax.grid(axis="y", linestyle="--", alpha=0.4, zorder=0)
+    ax.margins(y=0.22)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(frameon=False)
+
+    fig.tight_layout()
+    fig.savefig(outfile, dpi=130)
+    print(f"Đã lưu đồ thị phân rã: {outfile}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Benchmark brute force MD5")
     parser.add_argument("--no-gpu", action="store_true", help="Bỏ qua phiên bản GPU")
@@ -112,6 +160,7 @@ def main():
 
     results, N = run_benchmarks(use_gpu=not args.no_gpu)
     plot(results, N, outfile=args.out)
+    plot_breakdown(results)
 
 
 if __name__ == "__main__":

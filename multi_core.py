@@ -28,7 +28,7 @@ def _worker(args):
 
 
 def crack(target_hash, charset=CHARSET, length=PASSWORD_LENGTH, workers=None,
-          prefix_len=2):
+          prefix_len=2, timings=None):
     """Tìm mật khẩu khớp target_hash bằng nhiều tiến trình.
 
     workers    : số tiến trình (mặc định = số lõi CPU).
@@ -38,25 +38,54 @@ def crack(target_hash, charset=CHARSET, length=PASSWORD_LENGTH, workers=None,
           nên vòng cuối chỉ 4/8 lõi làm việc -> efficiency tối đa 90%).
         - 2 -> len(charset)^2 công việc (1.296 việc). Việc "nhỏ", các lõi rảnh
           lấy việc tiếp ngay nên tải đều hơn, efficiency cao hơn khi nhiều lõi.
+    timings    : nếu truyền vào một dict, hàm điền thời gian từng phần (xem
+                 common.print_breakdown). Phần SONG SONG là lúc các worker chạy;
+                 phần TUẦN TỰ gồm: chia việc, fork pool, dọn pool.
 
     Trả về (mật_khẩu_hoặc_None, số_lần_thử_ước_lượng).
     """
     workers = workers or mp.cpu_count()
     prefix_len = max(1, min(prefix_len, length))
-    # Mỗi tiền tố là một công việc độc lập -> len(charset)^prefix_len công việc.
-    tasks = [("".join(p), target_hash, charset, length)
-             for p in itertools.product(charset, repeat=prefix_len)]
 
+    # --- (TUẦN TỰ) Chia việc: sinh danh sách prefix + tính chunksize ---
+    # Mỗi tiền tố là một công việc độc lập -> len(charset)^prefix_len công việc.
     # Gom việc thành lô (chunk) để giảm chi phí gửi/nhận giữa các tiến trình (IPC),
     # nhưng vẫn đủ nhiều lô (~4 lô/lõi) để lõi nào rảnh thì lấy lô tiếp -> tải đều.
+    _t = time.perf_counter()
+    tasks = [("".join(p), target_hash, charset, length)
+             for p in itertools.product(charset, repeat=prefix_len)]
     chunksize = max(1, len(tasks) // (workers * 4))
+    t_split = time.perf_counter() - _t
 
-    with mp.Pool(processes=workers) as pool:
+    # --- (TUẦN TỰ) Khởi tạo pool: fork/spawn các tiến trình con ---
+    _t = time.perf_counter()
+    pool = mp.Pool(processes=workers)
+    t_pool_setup = time.perf_counter() - _t
+
+    found = None
+    try:
+        # --- (SONG SONG) Các worker vét cạn đồng thời trên nhiều lõi ---
+        _t = time.perf_counter()
         for result in pool.imap_unordered(_worker, tasks, chunksize=chunksize):
             if result is not None:
-                pool.terminate()  # dừng sớm khi đã tìm ra
-                return result, total_space(charset, length)
-    return None, total_space(charset, length)
+                found = result
+                break  # dừng sớm khi đã tìm ra
+        t_parallel = time.perf_counter() - _t
+    finally:
+        # --- (TUẦN TỰ) Dừng & dọn pool ---
+        _t = time.perf_counter()
+        pool.terminate()
+        pool.join()
+        t_teardown = time.perf_counter() - _t
+
+    if timings is not None:
+        timings["parallel"] = {"worker vét cạn (nhiều lõi)": t_parallel}
+        timings["serial"] = {
+            "chia việc theo prefix": t_split,
+            "khởi tạo pool (fork)": t_pool_setup,
+            "dừng & dọn pool": t_teardown,
+        }
+    return found, total_space(charset, length)
 
 
 if __name__ == "__main__":
@@ -67,9 +96,13 @@ if __name__ == "__main__":
     target = md5_hex(password)
     print(f"[{mp.cpu_count()} core] Không gian: {N:,} | mục tiêu: {password} ({target})")
 
+    from common import print_breakdown
+
+    timings = {}
     t0 = time.perf_counter()
-    found, tried = crack(target)
+    found, tried = crack(target, timings=timings)
     dt = time.perf_counter() - t0
 
     print(f"[{mp.cpu_count()} core] Tìm thấy: {found} trong {dt:.3f}s "
           f"(~{tried/dt/1e6:.2f} triệu hash/giây)")
+    print_breakdown(f"{mp.cpu_count()} core", timings)
